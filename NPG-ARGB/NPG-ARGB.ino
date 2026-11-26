@@ -26,13 +26,13 @@
 #include <Adafruit_NeoPixel.h>
 #include <vector>
 
-#define LED_PIN 22 // Pin connected to the NeoPixel data input
-#define NUM_PIXELS 8
-#define EMG_PIN A0 // Channel 1
+#define LED_PIN 15 // Pin connected to the NeoPixel data input, 15 for NPG-Lite, Change if using a custom LED strip
+#define NUM_PIXELS 6 // Number of pixels in the NeoPixel strip, 6 for NPG-Lite, Change if using a custom LED strip
+#define EMG_PIN A0 // Channel 1 of NPG Lite
 
 #define SAMPLE_RATE 500
 #define EMG_THRESHOLD 50
-#define FADE_MS 300 // 0 -> max (and max -> 0) in this many milliseconds
+#define FADE_MS 300 // 0 to max (and max to 0) in this many milliseconds
 #define LED_UPDATE_MS 10
 
 Adafruit_NeoPixel strip(NUM_PIXELS, LED_PIN, NEO_GRB + NEO_KHZ800);

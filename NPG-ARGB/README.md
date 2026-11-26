@@ -1,16 +1,27 @@
 # NPG ARGB
 
-Control an addressable RGB (NeoPixel / WS2812) LED strip with one-channel EMG. Flex to fade the LEDs in, relax to fade them out.
+Control the NeoPixel LEDs on NPG Lite, or any addressable RGB (NeoPixel / WS2812) LED strip, with one-channel EMG. Flex to fade the LEDs in, relax to fade them out.
 
 ## What You Need
 
+**Using the NPG Lite NeoPixels (default):**
+
 - NPG Lite with the `NPG-ARGB.ino` firmware
-- Any addressable RGB LED strip (NeoPixel / WS2812)
-- STEMMA QT / Qwiic cable
-- Three gel electrodes and snap cables
+- Three gel electrodes
 - Alcohol swabs for cleaning the skin
 
-## Connections and Electrode Placement
+**Using a custom LED strip (optional), also add:**
+
+- Any addressable RGB LED strip (NeoPixel / WS2812)
+- STEMMA QT / Qwiic cable
+
+## Connections
+
+### NPG Lite NeoPixels (default)
+
+No wiring needed. The sketch is set up for the 6 NeoPixels on NPG Lite (pin 15).
+
+### Custom LED Strip
 
 1. Connect the strip to the Qwiic port of NPG Lite using a STEMMA QT / Qwiic cable. The SDA pin (GPIO 22) is used as a GPIO to drive the LEDs:
    - Blue (SDA) to the strip's data-in (DIN)
@@ -21,28 +32,31 @@ Control an addressable RGB (NeoPixel / WS2812) LED strip with one-channel EMG. F
    You can use a STEMMA QT to male jumper cable, or cut one end of the cable and solder the wires directly to the strip.
 
    **Power:** The strip is powered from the Qwiic port's 3V3, so use a short strip. For longer strips, use a separate power supply and connect its GND to NPG Lite's GND.
-2. Prepare the electrode areas with alcohol swabs and let the skin dry completely.
-3. Connect the EMG electrodes to channel A0:
-   - Place the positive and negative electrodes a few centimetres apart over a muscle, for example a forearm flexor.
+2. In the sketch, set `LED_PIN` to `22` and `NUM_PIXELS` to the number of LEDs on your strip.
+
+## Electrode Placement
+
+1. Clean the skin on the back of your upper arm (triceps) with alcohol swabs and let it dry completely.
+2. Connect the EMG electrodes to channel A0:
+   - Place the positive and negative electrodes on the triceps, a few centimetres apart.
    - Keep both electrodes parallel to the muscle fibres.
-   - Place the reference electrode on a nearby bony or less muscular area.
+   - Place the reference electrode on a nearby bony area, for example the elbow.
 
 ## Getting Started
 
-1. Set `NUM_PIXELS` at the top of the sketch to match your strip.
-2. Upload the firmware and turn on or reset NPG Lite.
-3. Flex the muscle to fade the LEDs in, relax to fade them out.
+1. Upload the firmware and turn on or reset NPG Lite.
+2. Flex your arm to fade the LEDs in, relax to fade them out.
 
 ## Customization
 
 All settings are at the top of the sketch.
 
-| Setting         | What it does                                       |
-|-----------------|----------------------------------------------------|
-| `LED_PIN`       | Pin driving the strip's data-in (default 22, SDA on the Qwiic port) |
-| `NUM_PIXELS`    | Number of LEDs on your strip                       |
-| `EMG_THRESHOLD` | Envelope level above which the LEDs fade in        |
-| `FADE_MS`       | Time in ms for a full fade from off to full, and back |
+| Setting         | What it does                                                        |
+|-----------------|---------------------------------------------------------------------|
+| `LED_PIN`       | Pin driving the LEDs (default 15 for NPG Lite, 22 for a Qwiic strip) |
+| `NUM_PIXELS`    | Number of LEDs (default 6 for NPG Lite)                             |
+| `EMG_THRESHOLD` | Envelope level above which the LEDs fade in                         |
+| `FADE_MS`       | Time in ms for a full fade from off to full, and back               |
 
 ### Setting the Threshold
 
