@@ -23,16 +23,17 @@ No wiring needed. The sketch is set up for the 6 NeoPixels on NPG Lite (pin 15).
 
 ### Custom LED Strip
 
-1. Connect the strip to the Qwiic port of NPG Lite using a STEMMA QT / Qwiic cable. The SDA pin (GPIO 22) is used as a GPIO to drive the LEDs:
-   - Blue (SDA) to the strip's data-in (DIN)
+1. Connect the strip to the Qwiic port of NPG Lite using a STEMMA QT / Qwiic cable:
+   - Blue (SDA, pin 22) to the strip's data-in (DIN)
    - Red (3V3) to the strip's power
    - Black (GND) to the strip's GND
-   - Yellow (SCL) is not used
+
+   The data wire can be either Blue (SDA, pin 22) or Yellow (SCL, pin 23). Just set `LED_PIN` to the pin of the wire you used.
 
    You can use a STEMMA QT to male jumper cable, or cut one end of the cable and solder the wires directly to the strip.
 
    **Power:** The strip is powered from the Qwiic port's 3V3, so use a short strip. For longer strips, use a separate power supply and connect its GND to NPG Lite's GND.
-2. In the sketch, set `LED_PIN` to `22` and `NUM_PIXELS` to the number of LEDs on your strip.
+2. In the sketch, set `LED_PIN` to `22` (or `23` if you used the Yellow wire) and `NUM_PIXELS` to the number of LEDs on your strip.
 
 ## Electrode Placement
 
@@ -53,7 +54,7 @@ All settings are at the top of the sketch.
 
 | Setting         | What it does                                                        |
 |-----------------|---------------------------------------------------------------------|
-| `LED_PIN`       | Pin driving the LEDs (default 15 for NPG Lite, 22 for a Qwiic strip) |
+| `LED_PIN`       | Pin driving the LEDs (default 15 for NPG Lite, 22 or 23 for a Qwiic strip) |
 | `NUM_PIXELS`    | Number of LEDs (default 6 for NPG Lite)                             |
 | `EMG_THRESHOLD` | Envelope level above which the LEDs fade in                         |
 | `FADE_MS`       | Time in ms for a full fade from off to full, and back               |
