@@ -50,11 +50,12 @@ void sendDroneControlPacket();
 void buildDroneControlMessage(uint8_t *out, int &len);
 
 // ===== DRONE CONNECTION =====
-// drone broadcasts an SSID like
-// "FLOW-UFO-XXXXXX", so we scan for anything starting with this prefix
+// drone broadcasts an SSID like "FLOW-UFO-XXXXXX", or "UDL-NeuroMini-XXXXXX" after
+// the wired rename (same per-drone suffix), so we scan for either prefix
 // instead of using a fixed SSID.
 const char *DRONE_SSID_PREFIX = "FLOW-UFO-";
-const char *DRONE_PASSWORD = "";  // set this if your FLOW-UFO drone requires a password
+const char *DRONE_SSID_PREFIX_RENAMED = "UDL-NeuroMini-";
+const char *DRONE_PASSWORD = "";  // set this if your drone requires a password
 const char *DRONE_IP = "192.168.1.1";
 const int DRONE_PORT = 7099;
 const int LOCAL_UDP_PORT = 8890;  // arbitrary local port for the outgoing socket
@@ -1055,12 +1056,12 @@ void droneEmergency() {
 }
 
 bool connectToDrone() {
-  Serial.println("Scanning for FLOW-UFO drones...");
+  Serial.println("Scanning for FLOW-UFO / UDL-NeuroMini drones...");
   while (true) {
     int n = WiFi.scanNetworks();
     String droneSSID = "";
     for (int i = 0; i < n; i++) {
-      if (WiFi.SSID(i).startsWith(DRONE_SSID_PREFIX)) {
+      if (WiFi.SSID(i).startsWith(DRONE_SSID_PREFIX) || WiFi.SSID(i).startsWith(DRONE_SSID_PREFIX_RENAMED)) {
         droneSSID = WiFi.SSID(i);
         break;
       }

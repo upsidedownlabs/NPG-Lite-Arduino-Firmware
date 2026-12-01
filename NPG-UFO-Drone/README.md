@@ -238,13 +238,13 @@ Separate thresholds for each hand (adjustable via web UI in  Firmware, fixed at 
 
 ### Basic Firmware
 
-* Scans for networks starting with `"FLOW-UFO-` on startup
+* Scans for networks starting with `FLOW-UFO-` or `UDL-NeuroMini-` on startup
 * Attempts connection up to 3 times, then continues without drone (orange LED)
 * Checks connection every 5 seconds and attempts one reconnect on drop
 
 ###  Firmware
 
-* Scans for `"FLOW-UFO-` networks and **retries indefinitely** until connected
+* Scans for `FLOW-UFO-` or `UDL-NeuroMini-` networks and **retries indefinitely** until connected
 * On connection loss, immediately re-enters the infinite scan-and-connect loop
 * UDP is re-initialized automatically after reconnect
 * The `command` SDK mode command is sent once after initial connection
