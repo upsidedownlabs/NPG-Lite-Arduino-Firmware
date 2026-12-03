@@ -79,21 +79,16 @@ Mode currentMode = MODE_OFF;                 // Off by default
 bool lastButtonState = HIGH;
 unsigned long lastButtonTime = 0;
 
-// BLE LED state machine
-enum LedState
-{
-  LED_RED,
-  LED_GREEN,
-  LED_BLUE_FADE
-};
-LedState ledState = LED_RED;
+// BLE LED
+bool blinkLedActive = false;
 unsigned long lastBlinkLedMs = 0;
 uint32_t lastPixel0Color = 0xFFFFFFFF;
 
 // HID Variables
 BLEHIDDevice *pHIDDevice;
 BLECharacteristic *pInputCharacteristic;
-bool clientConnected = false;
+volatile bool clientConnected = false;
+volatile bool disconnectPending = false; // handled in loop so only the loop touches the HID report
 
 // EEG Processing Variables
 float envelopeBuffer[ENVELOPE_WINDOW_SIZE] = {0};
@@ -102,7 +97,7 @@ float envelopeSum = 0;
 float currentEEGEnvelope = 0;
 
 // HID Report Descriptor for Keyboard with Volume Up
-// Single report so it works on all ESP32 core versions
+// Report ID 1 carries the keyboard fields and the Volume Up bit
 static const uint8_t _hidReportDescriptor[] = {
     USAGE_PAGE(1), 0x01, // USAGE_PAGE (Generic Desktop Ctrls)
     USAGE(1), 0x06,      // USAGE (Keyboard)
@@ -146,17 +141,14 @@ class MyCallbacks : public BLEServerCallbacks
   void onConnect(BLEServer *pServer)
   {
     clientConnected = true;
-    ledState = LED_GREEN;
     Serial.println("HID connected");
   }
 
   void onDisconnect(BLEServer *pServer)
   {
     clientConnected = false;
-    keyPressed = false;
-    ledState = LED_RED;
+    disconnectPending = true;
     Serial.println("HID disconnected");
-    BLEDevice::startAdvertising();
   }
 };
 
@@ -220,25 +212,14 @@ float updateEEGEnvelope(float sample)
 void updateBLELed()
 {
   uint32_t color;
-  if (ledState == LED_RED)
+  if (blinkLedActive && millis() - lastBlinkLedMs < BLUE_LED_DURATION)
   {
-    color = pixel.Color(20, 0, 0);
-  }
-  else if (ledState == LED_GREEN)
-  {
-    color = pixel.Color(0, 20, 0);
+    color = pixel.Color(0, 0, 30);
   }
   else
   {
-    if (millis() - lastBlinkLedMs < BLUE_LED_DURATION)
-    {
-      color = pixel.Color(0, 0, 30);
-    }
-    else
-    {
-      ledState = clientConnected ? LED_GREEN : LED_RED;
-      color = clientConnected ? pixel.Color(0, 20, 0) : pixel.Color(20, 0, 0);
-    }
+    blinkLedActive = false;
+    color = clientConnected ? pixel.Color(0, 20, 0) : pixel.Color(20, 0, 0);
   }
   if (color != lastPixel0Color)
   {
@@ -266,12 +247,24 @@ void updateModeLed()
   pixel.show();
 }
 
-// Press Space in Dino mode or Volume Up in Camera mode
-void pressKey()
+// True when the host is connected and subscribed to key reports
+// NimBLE has no 2902 descriptor object and handles subscription itself, same rule as notify()
+bool hidReady()
 {
-  if (!clientConnected || currentMode == MODE_OFF)
+  if (!clientConnected)
   {
-    return;
+    return false;
+  }
+  BLE2902 *cccd = (BLE2902 *)pInputCharacteristic->getDescriptorByUUID(BLEUUID((uint16_t)0x2902));
+  return cccd == nullptr || cccd->getNotifications();
+}
+
+// Press Space in Dino mode or Volume Up in Camera mode, returns true if sent
+bool pressKey()
+{
+  if (currentMode == MODE_OFF || !hidReady())
+  {
+    return false;
   }
 
   uint8_t report[REPORT_SIZE_BYTES] = {0};
@@ -290,15 +283,16 @@ void pressKey()
 
   keyPressed = true;
   keyPressTime = millis();
+  return true;
 }
 
-// Release all keys
+// Release all keys, the stored report is always cleared
 void releaseKey()
 {
+  uint8_t report[REPORT_SIZE_BYTES] = {0};
+  pInputCharacteristic->setValue(report, REPORT_SIZE_BYTES);
   if (clientConnected)
   {
-    uint8_t report[REPORT_SIZE_BYTES] = {0};
-    pInputCharacteristic->setValue(report, REPORT_SIZE_BYTES);
     pInputCharacteristic->notify();
   }
   keyPressed = false;
@@ -379,6 +373,8 @@ void setup()
   // Create HID Device
   pHIDDevice = new BLEHIDDevice(pServer);
   pInputCharacteristic = pHIDDevice->inputReport(1); // single report for all keys
+  uint8_t neutralReport[REPORT_SIZE_BYTES] = {};
+  pInputCharacteristic->setValue(neutralReport, sizeof(neutralReport)); // nothing pressed on first pairing
 
   pHIDDevice->manufacturer()->setValue("Upside Down Labs");
   pHIDDevice->pnp(0x02, 0xe502, 0xa111, 0x0210);
@@ -400,6 +396,14 @@ void setup()
 
 void loop()
 {
+  // Clear the stored report before advertising again
+  if (disconnectPending)
+  {
+    disconnectPending = false;
+    releaseKey();
+    BLEDevice::startAdvertising();
+  }
+
   updateBLELed();
   checkModeButton();
 
@@ -422,16 +426,20 @@ void loop()
     releaseKey();
   }
 
-  // Single blink detection with debounce
-  unsigned long debounceMs = (currentMode == MODE_CAMERA) ? CAMERA_DEBOUNCE_MS : BLINK_DEBOUNCE_MS;
-  if (blinkArmed && currentEEGEnvelope > BlinkThreshold && (nowMs - lastBlinkTime) >= debounceMs)
+  // Single blink detection, the blue LED shows every blink
+  if (blinkArmed && currentEEGEnvelope > BlinkThreshold)
   {
     blinkArmed = false;
-    lastBlinkTime = nowMs;
+    blinkLedActive = true;
     lastBlinkLedMs = nowMs;
-    ledState = LED_BLUE_FADE;
     Serial.println("Blink detected");
-    pressKey();
+
+    // Cooldown starts only when a key is actually sent
+    unsigned long debounceMs = (currentMode == MODE_CAMERA) ? CAMERA_DEBOUNCE_MS : BLINK_DEBOUNCE_MS;
+    if ((nowMs - lastBlinkTime) >= debounceMs && pressKey())
+    {
+      lastBlinkTime = nowMs;
+    }
   }
 
   // Re-arm once the envelope settles back down
