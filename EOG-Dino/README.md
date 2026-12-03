@@ -3,7 +3,13 @@
 Play the Chrome Dino game or take photos on your phone just by blinking. NPG Lite detects your eye blinks (EOG) and sends them as key presses over Bluetooth, like a wireless keyboard.
 
 - **Dino mode:** a blink presses `Space` to make the Dino jump.
-- **Camera mode:** a blink presses `Volume Up`, which takes a photo in most phone camera apps.
+- **Camera mode:** a blink presses `Volume Up`. It takes a photo only if the camera app uses Volume Up as the shutter.
+
+Both modes were tested with the built-in camera app and Chrome on:
+
+- iPhone 16 Pro (iOS 26)
+- Samsung Galaxy S24 (Android 16)
+- Motorola Edge 70 Max (Android 17)
 
 ## What You Need
 
@@ -25,11 +31,13 @@ Play the Chrome Dino game or take photos on your phone just by blinking. NPG Lit
 
 ## Getting Started
 
-1. Turn on NPG Lite and upload the firmware.
-2. In your computer or phone's Bluetooth settings, connect to **Blinky Dino xx:xx** (`xx:xx` is from the board's MAC address).
-3. Press the **BOOT** button to pick a mode.
-4. **Dino:** open `chrome://dino` in Chrome, then blink to jump.
-5. **Camera:** open your phone's camera app, then blink to take a photo.
+1. In Arduino IDE, install **Adafruit NeoPixel** from the Library Manager. Select **ESP32C6 Dev Module** with **USB CDC On Boot: Enabled**.
+2. Turn on NPG Lite and upload the firmware.
+3. Unplug the USB cable. Always run NPG Lite on battery while the electrodes are attached.
+4. In your computer or phone's Bluetooth settings, connect to **Blinky Dino xx:xx** (`xx:xx` is from the board's MAC address).
+5. Press the **BOOT** button to pick a mode.
+6. **Dino:** open `chrome://dino` in Chrome, then blink to jump.
+7. **Camera:** open your phone's camera app, then blink to take a photo.
 
 ## Modes and LEDs
 
