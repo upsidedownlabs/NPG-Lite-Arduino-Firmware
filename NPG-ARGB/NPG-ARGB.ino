@@ -176,10 +176,11 @@ void loop()
   unsigned long nowMicros = micros();
   if (nowMicros - lastEmgMicros >= 1000000UL / SAMPLE_RATE)
   {
-    lastEmgMicros += 1000000UL / SAMPLE_RATE;
+    lastEmgMicros = nowMicros; // skip missed samples instead of reading in a burst
 
     int rawEMG = analogRead(EMG_PIN);
-    float notched = notchEMG.process((float)rawEMG);
+    static const int startupBaseline = rawEMG; // remove the DC step at startup
+    float notched = notchEMG.process((float)(rawEMG - startupBaseline));
     float filtered = emgHP.process(notched);
     envelope = emgEnvelope.getEnvelope(fabs(filtered));
   }
