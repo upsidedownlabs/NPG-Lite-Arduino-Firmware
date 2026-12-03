@@ -68,7 +68,7 @@ bool keyPressed = false;
 unsigned long keyPressTime = 0;
 
 // Mode Configuration
-const unsigned long BUTTON_DEBOUNCE_MS = 200;
+const unsigned long BUTTON_DEBOUNCE_MS = 50;  // pin must be stable this long
 enum Mode
 {
   MODE_OFF,
@@ -310,9 +310,15 @@ void checkModeButton()
   bool buttonState = digitalRead(BUTTON_PIN);
   unsigned long nowMs = millis();
 
+  // Act only once the pin has been stable for BUTTON_DEBOUNCE_MS
+  static bool lastRawState = HIGH;
+  if (buttonState != lastRawState)
+  {
+    lastRawState = buttonState;
+    lastButtonTime = nowMs;
+  }
   if (buttonState != lastButtonState && (nowMs - lastButtonTime) >= BUTTON_DEBOUNCE_MS)
   {
-    lastButtonTime = nowMs;
     lastButtonState = buttonState;
 
     if (buttonState == LOW)
@@ -397,15 +403,12 @@ void loop()
   updateBLELed();
   checkModeButton();
 
+  // Sample at SAMPLE_RATE, skipping missed samples instead of reading in a burst
   static unsigned long lastMicros = micros();
-  unsigned long now = micros(), dt = now - lastMicros;
-  lastMicros = now;
-
-  static long timer = 0;
-  timer -= dt;
-  if (timer <= 0)
+  unsigned long now = micros();
+  if (now - lastMicros >= 1000000UL / SAMPLE_RATE)
   {
-    timer += 1000000L / SAMPLE_RATE;
+    lastMicros = now;
     int raw = analogRead(INPUT_PIN);
     float filt = highpass(Notch(raw));
     currentEEGEnvelope = updateEEGEnvelope(filt);
