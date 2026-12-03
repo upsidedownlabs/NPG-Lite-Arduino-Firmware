@@ -229,7 +229,8 @@ void updateBLELed()
   }
 }
 
-// Pixel 1: red = Off, blue = Dino mode, green = Camera mode
+// Pixel 5: red = Off, blue = Dino mode, green = Camera mode
+// Uses the battery LED for mode, listed as an exception in the root README
 void updateModeLed()
 {
   if (currentMode == MODE_CAMERA)
