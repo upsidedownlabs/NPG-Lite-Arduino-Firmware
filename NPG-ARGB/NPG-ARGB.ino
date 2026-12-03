@@ -26,8 +26,8 @@
 #include <Adafruit_NeoPixel.h>
 #include <vector>
 
-#define LED_PIN 15 // Pin connected to the NeoPixel data input, 15 for NPG-Lite, Change if using a custom LED strip
-#define NUM_PIXELS 6 // Number of pixels in the NeoPixel strip, 6 for NPG-Lite, Change if using a custom LED strip
+#define LED_PIN 15 // Onboard NeoPixels of NPG Lite
+#define NUM_PIXELS 6 // Number of onboard NeoPixels on NPG Lite
 #define EMG_PIN A0 // Channel 1 of NPG Lite
 
 #define SAMPLE_RATE 500

@@ -1,39 +1,18 @@
 # NPG ARGB
 
-Control the NeoPixel LEDs on NPG Lite, or any addressable RGB (NeoPixel / WS2812) LED strip, with one-channel EMG. Flex to fade the LEDs in, relax to fade them out.
+Control the six onboard NeoPixel LEDs on NPG Lite with one-channel EMG. Flex to fade the LEDs in, relax to fade them out.
 
 ## What You Need
 
-**Using the NPG Lite NeoPixels (default):**
-
 - NPG Lite with the `NPG-ARGB.ino` firmware
-- Three gel electrodes
+- Three gel electrodes and three BioAmp Snap Cables
 - Alcohol swabs for cleaning the skin
-
-**Using a custom LED strip (optional), also add:**
-
-- Any addressable RGB LED strip (NeoPixel / WS2812)
-- STEMMA QT / Qwiic cable
 
 ## Connections
 
-### NPG Lite NeoPixels (default)
+No LED wiring is needed. The sketch is set up for the six NeoPixels on NPG Lite (pin 15).
 
-No wiring needed. The sketch is set up for the 6 NeoPixels on NPG Lite (pin 15).
-
-### Custom LED Strip
-
-1. Connect the strip to the Qwiic port of NPG Lite using a STEMMA QT / Qwiic cable:
-   - Blue (SDA, pin 22) to the strip's data-in (DIN)
-   - Red (3V3) to the strip's power
-   - Black (GND) to the strip's GND
-
-   The data wire can be either Blue (SDA, pin 22) or Yellow (SCL, pin 23). Just set `LED_PIN` to the pin of the wire you used.
-
-   You can use a STEMMA QT to male jumper cable, or cut one end of the cable and solder the wires directly to the strip.
-
-   **Power:** The strip is powered from the Qwiic port's 3V3, so use a short strip. For longer strips, use a separate power supply and connect its GND to NPG Lite's GND.
-2. In the sketch, set `LED_PIN` to `22` (or `23` if you used the Yellow wire) and `NUM_PIXELS` to the number of LEDs on your strip.
+External LED strips are not supported yet, as the wiring and power need to be tested for each strip.
 
 ## Electrode Placement
 
@@ -45,19 +24,18 @@ No wiring needed. The sketch is set up for the 6 NeoPixels on NPG Lite (pin 15).
 
 ## Getting Started
 
-1. Upload the firmware and turn on or reset NPG Lite.
-2. Flex your arm to fade the LEDs in, relax to fade them out.
+1. In Arduino IDE, install **Adafruit NeoPixel** from the Library Manager. Select **ESP32C6 Dev Module** with **USB CDC On Boot: Enabled**.
+2. Turn on NPG Lite and upload the firmware.
+3. Flex your arm to fade the LEDs in, relax to fade them out.
 
 ## Customization
 
-All settings are at the top of the sketch.
+All settings are at the top of the sketch. Upload the sketch again after changing any of them.
 
-| Setting         | What it does                                                        |
-|-----------------|---------------------------------------------------------------------|
-| `LED_PIN`       | Pin driving the LEDs (default 15 for NPG Lite, 22 or 23 for a Qwiic strip) |
-| `NUM_PIXELS`    | Number of LEDs (default 6 for NPG Lite)                             |
-| `EMG_THRESHOLD` | Envelope level above which the LEDs fade in                         |
-| `FADE_MS`       | Time in ms for a full fade from off to full, and back               |
+| Setting         | What it does                                          |
+|-----------------|-------------------------------------------------------|
+| `EMG_THRESHOLD` | Envelope level above which the LEDs fade in           |
+| `FADE_MS`       | Time in ms for a full fade from off to full, and back |
 
 ### Setting the Threshold
 
@@ -68,6 +46,8 @@ All settings are at the top of the sketch.
    - LEDs do not turn on when flexing: decrease it.
 
 ### Setting the Fade Speed
+
+Use a positive value for `FADE_MS`.
 
 - Lower `FADE_MS`: faster fade.
 - Higher `FADE_MS`: slower, smoother fade. For example, `2000` gives a 2 second fade.
