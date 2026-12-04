@@ -29,6 +29,8 @@ Each folder is a self-contained Arduino sketch targeting a specific application.
 | Detects double and triple blinks from EOG signals using high‑pass and notch IIR filters with envelope detection. | [Blinky-Keys-Serial.ino](Blinky-Keys-Serial/Blinky-Keys-Serial.ino) |
 | Implements a BLE HID keyboard that sends right‑arrow on double blinks and left‑arrow on triple blinks to control slides in a presentation.| [Blinky-Keys-BLE.ino](Blinky-Keys-BLE/Blinky-Keys-BLE.ino) |
 | Implements a BLE gamepad that reads EEG and EMG signals to control games on Windows, using focus and muscle contractions.| [BCI-BLE-Gamepad.ino](BCI-BLE-Gamepad/BCI-BLE-Gamepad.ino) |
+| Fades the onboard NeoPixels in and out using single channel EMG. | [NPG-ARGB.ino](NPG-ARGB/NPG-ARGB.ino) |
+| BLE HID keyboard that plays the Chrome Dino game or takes phone photos using eye blinks (EOG). | [EOG-Dino.ino](EOG-Dino/EOG-Dino.ino) |
 
 ---
 
@@ -55,6 +57,8 @@ All BLE-enabled or peripheral-using sketches follow a shared 6-LED NeoPixel conv
 |--------|--------|
 | `Serial-FFT` · `BLE-Server` · `BLE-Client` · `BLE-BCI-Car` · `Blinky-Keys-Serial` · `Relay-Client` · `1CH-HCI-BCI-Serial` | Not needed |
 | `BCI-Blink-BLE` · `BCI-Blink-Serial` · `BCI-IR-Send` · `BCI-Relay-Server` · `BLE-BCI-Server-Toggle` · `Gyro-Motion-Detection` · `NPG-TELLO-Drone` | All LED occupied and |
+| `NPG-ARGB` | All 6 LEDs are used for the EMG fade |
+| `EOG-Dino` | LED 6 shows the current mode, no battery LED |
 
 ---
 ## For more information
