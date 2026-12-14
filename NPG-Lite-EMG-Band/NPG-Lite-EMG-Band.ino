@@ -67,12 +67,8 @@ uint32_t chiprev = efuse_hal_chip_revision();
 #define LED_BUILTIN 7
 #define PIXEL_PIN 15
 #define PIXEL_COUNT 6
-#elif defined(CONFIG_IDF_TARGET_ESP32C3)
-#define LED_BUILTIN 6
-#define PIXEL_PIN 3
-#define PIXEL_COUNT 4
 #else
-#error "Unsupported board: Please target either ESP32-C6 or ESP32-C3 in your Board Manager."
+#error "Unsupported board: Please target either ESP32-C6 in your Board Manager."
 #endif
 
 #define SDA 22
