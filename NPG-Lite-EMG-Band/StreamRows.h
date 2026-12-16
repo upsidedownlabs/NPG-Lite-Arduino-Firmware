@@ -60,7 +60,7 @@ class StreamRows {
   uint32_t stamp = 0, tokens = 0;
   bool paced = false;
 public:
-  LossCount dropped;
+  LossCount dropped, lifetimeDropped;
   uint32_t next() const { return seq; }
   void reset() { head = used = width = seq = 0; paced = false; }
   unsigned size() const { return used; }
@@ -69,6 +69,7 @@ public:
     if (used == Capacity || channels > (MaxWidth - 1) / 2 ||
         (used && width != 1 + 2 * channels)) {
       dropped.increment();
+      lifetimeDropped.increment();
       return;
     }
     width = 1 + 2 * channels;

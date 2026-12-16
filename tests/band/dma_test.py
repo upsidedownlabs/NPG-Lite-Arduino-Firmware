@@ -43,12 +43,17 @@ void adc_dma_start(){}
 void adc_dma_stop(){}
 void resetSampleState(){have_mask=0;}
 FifoClock motionClock;
+std::atomic<bool> advertisedMotion{true};
+bool motionRunning=false;
+bool configureMotion(bool active) { motionRunning=active; return true; }
 struct Sensor { void fifoEnd(){} void fifoStartRec(){} } IMU;
 struct Result {bool accepted;} submitStatus;
 struct BLECharacteristic {
-  unsigned len, seq, flags;
+  unsigned len, seq, flags, marks, endSignal, endMotion;
   void setValue(const char*){}
-  void setValue(uint8_t *p, unsigned n){len=shortWrite ? 0 : n; seq=p[0]; flags=n>=11?p[10]:0;}
+  void setValue(uint8_t *p, unsigned n){len=shortWrite ? 0 : n; seq=p[0]; flags=n>=11?p[10]:0;
+    if(n==19 && seq==3 && (flags&32) && !refuse){ ++marks; memcpy(&endSignal,p+2,4);memcpy(&endMotion,p+11,4); }
+  }
   unsigned getLength(){return len;}
   void notify(){++calls; submitStatus.accepted=!refuse;}
 } enhancedChar, *pEnhanced=&enhancedChar, signalChar, motionChar, *pDataCharacteristic=&signalChar, *pIMUCharacteristic=&motionChar;
@@ -131,6 +136,9 @@ int main() {
   refuse=true; pumpStreams(); assert(signalRows.size()==20 && enhancedChar.seq==3);
   refuse=false; pumpStreams(); assert(!signalRows.size() && enhancedChar.seq==1);
   puts("enhanced START status retry before data passed");
+  radioStats(a,m,f,o);
+  assert(a==30 && !m && !signalRows.dropped);
+  puts("START2 preserves lifetime drop counters");
   remaining=3*4; handle_adc_dma_and_notify(); motionRows.push(last_vals,3);
   tick=10; markRequest=streaming.snapshot(); pumpStreams();
   assert(!signalRows.size() && !motionRows.size() && enhancedChar.seq==3 && enhancedChar.flags==32);
@@ -144,10 +152,31 @@ int main() {
   markRequest=streaming.snapshot(); pumpStreams();
   assert(enhancedChar.seq==3 && enhancedChar.flags==36);
   puts("unknown hardware overflow survives periodic status until MARK");
-  fifoOverflow.n.store(65535); markRequest=streaming.snapshot();pumpStreams();
+  tick+=1100; pumpStreams(); assert(enhancedChar.flags==4);
+  puts("lost marker cannot clear uncertainty within the same session");
+  streaming.set(true,56); syncSession(); pumpStreams();
+  const auto beforeMarks=enhancedChar.marks;
+  remaining=23*4; handle_adc_dma_and_notify(); motionRows.push(last_vals,3);
+  credits=0; markRequest=streaming.snapshot(); pumpStreams();
+  // A stalled link must not move the cut as both producers keep sampling.
+  remaining=4*4; handle_adc_dma_and_notify(); motionRows.push(last_vals,3);
+  credits=1; refuse=true; pumpStreams(); refuse=false;
+  for(int i=0;i<5 && enhancedChar.marks==beforeMarks;++i){tick+=40;pumpStreams();}
+  assert(enhancedChar.marks==beforeMarks+1 && enhancedChar.endSignal==23 && enhancedChar.endMotion==1);
+  assert(signalRows.size()==4 && motionRows.size()==1);
+  puts("MARK freezes both totals through zero credits, rejection and new acquisition");
+  tick+=100; fifoOverflow.n.store(65535); markRequest=streaming.snapshot();pumpStreams();
   fifoOverflow.increment(); markRequest=streaming.snapshot();pumpStreams();
   assert(enhancedChar.flags==36);
   puts("saturated loss counters fail closed on subsequent MARK");
+  streaming.set(false);
+  advertisedMotion=false; // INFO read before the idle retry sees the fault.
+  syncSession(); // Simulated successful idle FIFO recovery.
+  streaming.set(true,57); syncSession(); assert(!motionRunning);
+  streaming.set(false); syncSession();
+  advertisedMotion=true; // A fresh idle INFO now allows XYZ.
+  streaming.set(true,58); syncSession(); assert(motionRunning);
+  puts("idle recovery cannot add an unadvertised XYZ stream");
 }
 '''
 with TemporaryDirectory() as folder:

@@ -46,7 +46,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "Wire.h"
-#include "SparkFunLIS3DH.h"
+#include "BandImu.h"
 
 
 // ADC includes
@@ -169,6 +169,9 @@ public:
 };
 static BLECharacteristic *pEnhanced;
 static std::atomic<uint32_t> markRequest{0};
+// Clients that skip INFO retain legacy discovery. An idle INFO read pins
+// the advertised profile, even if the FIFO recovers before START arrives.
+static std::atomic<bool> advertisedMotion{true};
 static StreamEpoch enhancedSubscription, streaming, signalSubscription, motionSubscription;
 static uint32_t sessionEpoch, signalEpoch, motionEpoch;
 static std::atomic<uint32_t> peerMtu{23}, peerId{UINT16_MAX};
@@ -178,8 +181,8 @@ uint8_t mac[6];
 
 // Cumulative since boot, including across STOP/START and reconnect.
 void radioStats(uint16_t &adc, uint16_t &motion, uint16_t &failed, uint16_t &overflow) {
-  adc = signalRows.dropped;
-  motion = motionRows.dropped;
+  adc = signalRows.lifetimeDropped;
+  motion = motionRows.lifetimeDropped;
   failed = submitFailures;
   uint32_t total = uint32_t(adcOverflow) + uint32_t(fifoOverflow);
   overflow = total > UINT16_MAX ? UINT16_MAX : total;
@@ -295,6 +298,7 @@ class MyServerCallbacks : public BLEServerCallbacks {
   }
 #if defined(CONFIG_BLUEDROID_ENABLED)
   void onConnect(BLEServer *pServer, esp_ble_gatts_cb_param_t *param) override {
+    advertisedMotion.store(true);
     peerId = param->connect.conn_id;
     peerMtu = 23;
     radio::connect(pServer, param);
@@ -556,55 +560,42 @@ void checkChannelCount() {
 }
 
 
-LIS3DH IMU(I2C_MODE, 0x19);
-static bool motionReady = false;
+static_assert(chords::motionHz == 100, "LIS3DH ODR and INFO must match");
+static BandImu<TwoWire> imu(Wire);
 static uint32_t lastMotionPoll;
 static FifoClock motionClock;
+
+static bool configureMotion(bool active) {
+  lastMotionPoll = millis();
+  if (!imu.detected() || (active && !imu.ready())) return false;
+  if (imu.configure(active)) return true;
+  fifoOverflow.increment();
+  return false;
+}
 
 // The sensor still samples at 100 Hz. Poll its hardware FIFO every five
 // periods in loop(), avoiding a second BLE sender and a racing FIFO reset.
 static void drainMotion() {
-  if (!motionReady || !(motionEpoch & 1)) return;
+  if (!(motionEpoch & 1)) return;
   uint32_t now = millis();
   if (now - lastMotionPoll < 5000u / chords::motionHz) return;
   lastMotionPoll = now;
-  uint8_t status = IMU.fifoGetStatus();
-  if (status & 0x40) fifoOverflow.increment();  // OVRN_FIFO: full, not a row count
-  const uint32_t anchor = micros();
-  unsigned count = (status & 0x40) ? 32 : status & 0x1f;
-  const uint32_t first = motionClock.first(anchor,count,1000000u/chords::motionHz);
-  for (unsigned i = 0; i < count; ++i) {
-    uint16_t xyz[] = {uint16_t(IMU.readRawAccelX()), uint16_t(IMU.readRawAccelY()),
-                      uint16_t(IMU.readRawAccelZ())};
-    motionRows.push(xyz, 3, first + i*(1000000u/chords::motionHz));
-  }
+  imu.drain(micros(), 1000000u / chords::motionHz, motionClock, motionRows, fifoOverflow);
 }
 
 class InfoCallbacks : public BLECharacteristicCallbacks {
   void onRead(BLECharacteristic *c) override {
     uint8_t data[20]{};
-    chords::encode(data, NUM_CHANNELS - 1, motionReady ? chords::motionHz : 0, streaming);
+    const bool running = streaming;
+    const bool available = imu.ready();
+    if (!running) advertisedMotion.store(available);
+    chords::encode(data, NUM_CHANNELS - 1, available && advertisedMotion.load() ? chords::motionHz : 0, running);
     c->setValue(data, sizeof(data));
   }
 };
 
 void imu_task_setup() {
-  IMU.settings.adcEnabled = 0;
-  IMU.settings.tempEnabled = 0;
-  IMU.settings.accelSampleRate = chords::motionHz;
-  IMU.settings.accelRange = 2;         //Max G force readable.  Can be: 2, 4, 8, 16
-  IMU.settings.xAccelEnabled = 1;
-  IMU.settings.yAccelEnabled = 1;
-  IMU.settings.zAccelEnabled = 1;
-  //FIFO control settings
-  IMU.settings.fifoEnabled = 1;
-  IMU.settings.fifoThreshold = 5;  //Can be 0 to 32
-  IMU.settings.fifoMode = 2;
-
-  if (IMU.begin() == IMU_SUCCESS) {
-    IMU.fifoBegin();
-    IMU.fifoEnd();  // bypass until a subscribed session starts
-    motionReady = true;
+  if (imu.begin()) {
     pixels.setPixelColor(2, pixels.Color(0, PIXEL_BRIGHTNESS, 0));
     pixels.show();
   }
@@ -705,7 +696,7 @@ void setup() {
     Wire.setClock(400000);
     imu_task_setup();
   }
-  if (!motionReady) {
+  if (!imu.ready()) {
     pixels.setPixelColor(2, pixels.Color(PIXEL_BRIGHTNESS, 0, 0));
     pixels.show();
   }
@@ -733,6 +724,14 @@ static uint32_t scanTime;
 static bool startPending;
 static uint32_t lastReport;
 static uint16_t seenAdc, seenFifo;
+// Owned by loop(). Freeze the queued prefix and its producer counters together,
+// before checking BLE credits. Later scans stay queued behind the boundary.
+static struct {
+  bool active;
+  unsigned signalLeft, motionLeft;
+  uint32_t signalEnd, motionEnd;
+  uint16_t signalDrops, motionDrops;
+} cut{};
 static void syncSession() {
   const uint32_t next = streaming.snapshot();
   const bool framed = StreamEpoch::tag(next) != 0;
@@ -753,13 +752,10 @@ static void syncSession() {
     motionRows.reset();
     motionClock.reset();
     motionEpoch = motion;
-    if (motionReady) {
-      IMU.fifoEnd();
-      if (next & motion & 1) IMU.fifoStartRec();
-      lastMotionPoll = millis();
-    }
+    configureMotion((next & motion & 1) != 0 && advertisedMotion.load());
   }
   if (restart) {
+    cut = {};
     if (framed) {
       signalRows.dropped.n.store(0); motionRows.dropped.n.store(0);
       startPending = true; lastReport = millis();
@@ -785,6 +781,11 @@ static void pumpStreams() {
   // Bound work per pass and alternate first choice even after a rejection.
   // Zero credits is backpressure, not a failed submission.
   for (unsigned budget = 0; budget < 4 && currentSession(); ++budget) {
+    const uint8_t tag = StreamEpoch::tag(sessionEpoch);
+    if (tag && !cut.active && markRequest.load() == sessionEpoch) {
+      cut = {true, signalRows.size(), motionRows.size(), signalRows.next(), motionRows.next(),
+             signalRows.dropped, motionRows.dropped};
+    }
     static bool waiting = false;
     if (!esp_ble_get_cur_sendable_packets_num(id)) {
       if (!waiting && (signalRows.size() || motionRows.size())) { blocked.increment(); waiting = true; }
@@ -802,29 +803,42 @@ static void pumpStreams() {
       if (!submitStatus.accepted) submitFailures.increment();
       return submitStatus.accepted;
     };
-    const uint8_t tag = StreamEpoch::tag(sessionEpoch);
-    const bool drain = tag && markRequest.load()==sessionEpoch;
-    const bool marker = drain && !signalRows.size() && !motionRows.size() && !startPending;
+    const bool marker = cut.active && !cut.signalLeft && !cut.motionLeft && !startPending;
     if (tag && (startPending || marker || millis()-lastReport >= 1000)) {
       const uint16_t a=adcOverflow, m=fifoOverflow;
       uint8_t status[19] = {3,tag};
-      cdp::put(status+2,signalRows.next()); cdp::put(status+6,micros());
+      cdp::put(status+2,cut.active ? cut.signalEnd : signalRows.next()); cdp::put(status+6,micros());
       // Once saturated, an unchanged counter can no longer certify integrity.
       const bool uncertain = a != seenAdc || m != seenFifo || a == UINT16_MAX || m == UINT16_MAX ||
                              signalRows.dropped == UINT16_MAX || motionRows.dropped == UINT16_MAX;
       status[10] = (startPending ? 16 : marker ? 32 : 0) | (uncertain ? 4 : 0);
-      cdp::put(status+11,motionRows.next());
-      cdp::put(status+15,signalRows.dropped,2); cdp::put(status+17,motionRows.dropped,2);
+      cdp::put(status+11,cut.active ? cut.motionEnd : motionRows.next());
+      cdp::put(status+15,cut.active ? cut.signalDrops : uint16_t(signalRows.dropped),2);
+      cdp::put(status+17,cut.active ? cut.motionDrops : uint16_t(motionRows.dropped),2);
       if (!submit(status,sizeof(status))) return;
-      // A successfully submitted notification can still be lost. Keep the
-      // overflow latch through the boundary that authorizes normal export.
-      if (marker) { markRequest.store(0); seenAdc=a; seenFifo=m; }
+      // Queue acceptance is not receipt. Only a fresh START2 can establish
+      // a new hardware-loss baseline; MARK never clears this session's loss.
+      if (marker) {
+        uint32_t expected = sessionEpoch;
+        markRequest.compare_exchange_strong(expected, 0);
+        cut = {};
+      }
       startPending=false; lastReport=millis();
       continue;
     }
     auto send = [&]() {
-      if (motion) return (motionEpoch & 1) ? motionRows.send(peerMtu, drain && motionRows.size()<5 ? motionRows.size() : 5, submit, millis(), chords::motionHz, tag, 2) : Tx::Waiting;
-      return (signalEpoch & 1) ? signalRows.send(peerMtu, drain && signalRows.size()<BLOCK_COUNT ? signalRows.size() : BLOCK_COUNT, submit, millis(), chords::signalHz, tag, 1) : Tx::Waiting;
+      if (!((motion ? motionEpoch : signalEpoch) & 1)) return Tx::Waiting;
+      unsigned &left = motion ? cut.motionLeft : cut.signalLeft;
+      unsigned target = motion ? 5 : BLOCK_COUNT;
+      if (cut.active && left < target) target = left;
+      if (!target) return Tx::Waiting;
+      const unsigned before = motion ? motionRows.size() : signalRows.size();
+      const Tx result = motion
+        ? motionRows.send(peerMtu, target, submit, millis(), chords::motionHz, tag, 2)
+        : signalRows.send(peerMtu, target, submit, millis(), chords::signalHz, tag, 1);
+      if (cut.active && result == Tx::Accepted)
+        left -= before - (motion ? motionRows.size() : signalRows.size());
+      return result;
     };
     Tx result = send();
     if (result == Tx::Waiting) {
