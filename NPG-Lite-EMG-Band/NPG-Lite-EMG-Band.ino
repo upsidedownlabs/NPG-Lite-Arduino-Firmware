@@ -29,6 +29,9 @@
 #include <Arduino.h>
 #include <math.h>
 #include <BLEDevice.h>
+#include "ChordsInfo.h"
+#include "StreamRows.h"
+#include <esp_gatt_common_api.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <Adafruit_NeoPixel.h>
@@ -48,14 +51,15 @@
 
 // ADC includes
 #include "esp_bt.h"                   // release Classic BT memory, TX power levels
+#include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_continuous.h"   // ADC continuous (DMA) driver
 #include "esp_adc/adc_cali.h"         // ADC raw-to-millivolts calibration
 #include "esp_adc/adc_cali_scheme.h"  // Curve-fitting calibration scheme
 #include "hal/adc_types.h"            // adc_atten_t, bit width, etc.
 #include "soc/soc_caps.h"             // SOC_ADC_DIGI_RESULT_BYTES
 
-#if !defined(CONFIG_BLUEDROID_ENABLED) && !defined(CONFIG_NIMBLE_ENABLED)
-#error "BLE stack not enabled: this sketch needs either Bluedroid or NimBLE from the ESP32 Arduino core."
+#if !defined(CONFIG_BLUEDROID_ENABLED)
+#error "This transport requires ESP32 Bluedroid."
 #endif
 
 // ----- Chip-specific Pin Definitions -----
@@ -74,27 +78,20 @@ uint32_t chiprev = efuse_hal_chip_revision();
 #define SDA 22
 #define SCL 23
 #define NUM_CHANNELS_MAX 7           // Max channels supported (Beast Playmate)
-#define BLE_PAYLOAD_BUFFERS 2        // Number of buffers for BLE payloads to prevent overflow (Change if you need more buffers)
 #define PIXEL_BRIGHTNESS 7           // Brightness of Neopixel LED
-#define BLOCK_COUNT 20               // Batch size: 10 samples per notification
-#define SAMP_RATE 500.0              // Sampling rate per channel (500 Hz)
+#define BLOCK_COUNT 20               // Target 20 samples per notification
+static_assert(chords::adcBits == ADC_BITWIDTH_12, "ADC width and INFO must match");
 #define BATTERY_PIN A6               // Battery voltage pin
 #define BOOT_MIN_BATTERY 10.0        // Minimum battery percentage to boot
 #define STREAMING_MIN_BATTERY 5.0    // Minimum battery percentage to start streaming
-#define BLE_TX_POWER ESP_PWR_LVL_P3  // +3 dBm for advertising and the active connection
+#define BAND_STAGE 2
+#include "RadioHealth.h"
+#define BLE_TX_POWER radio::power
 #define ADV_INTERVAL 0x0128          // 296 * 0.625 ms = 185 ms advertising interval
 
 // Global variables for Channel count and packet size
 static uint8_t NUM_CHANNELS = 4;       // Number of BioAmp channels + 1 channel for battery
-static uint8_t SINGLE_SAMPLE_LEN = 0;  // Each sample: (No. of bioAmp channels * 2 bytes) + 1 counter
-static uint16_t NEW_PACKET_LEN = 0;    // Packet length (BLOCK_COUNT * SINGLE_SAMPLE_LEN)
 static bool isBeastPlaymate = false;
-
-// Recompute packet sizes to adjust for channel count changes
-static inline void recomputePacketSizes() {
-  SINGLE_SAMPLE_LEN = (uint8_t)(2 * (NUM_CHANNELS - 1) + 1);
-  NEW_PACKET_LEN = (uint16_t)(BLOCK_COUNT * SINGLE_SAMPLE_LEN);
-}
 
 // Onboard Neopixel at PIXEL_PIN
 Adafruit_NeoPixel pixels(PIXEL_COUNT, PIXEL_PIN, NEO_GRB + NEO_KHZ800);
@@ -147,26 +144,51 @@ float interpolatePercentage(float voltage) {
 #define IMU_CHAR_UUID "5a153fa9-7be0-400c-8ef8-d84502b31c4d"      // For IMPU Data (notify only)
 
 // ----- Global Variables -----
-uint8_t blePayload[BLE_PAYLOAD_BUFFERS][BLOCK_COUNT * (2 * (NUM_CHANNELS_MAX - 1) + 1)] = { 0 };
-static uint8_t payload_wr = 0;    // buffer currently being filled
-static uint8_t payload_rd = 0;    // next full buffer to notify
-static uint8_t payload_full = 0;  // number of full buffers ready
-static uint8_t sampleIndex = 0;   // How many samples accumulated in current batch
-volatile bool streaming = false;  // True when "START" command is received
-uint8_t mac[6];                   // Array to store 6-byte MAC address
+// Only loop() mutates acquisition state and queues. BLE callbacks publish
+// epochs; no ring, DMA handle or FIFO is reset from the Bluetooth task.
+static_assert(signalCapacity >= 4 * chords::signalHz && motionCapacity >= 4 * chords::motionHz,
+              "Four seconds of transport reserve required");
+static StreamRows<signalCapacity, 13> signalRows;
+static StreamRows<motionCapacity, 7> motionRows;
+static std::atomic<uint32_t> depths{0}, peaks{0};
+static LossCount blocked;
+class QueueHealth : public BLECharacteristicCallbacks {
+public:
+  void onRead(BLECharacteristic *ch) override {
+    uint32_t d = depths.load(), peak = peaks.load();
+    uint16_t values[] = {1, uint16_t(d), uint16_t(d >> 16), uint16_t(peak), uint16_t(peak >> 16),
+                         blocked, signalCapacity, motionCapacity};
+    uint8_t packet[20]{};
+    for (unsigned i = 0; i < 8; ++i) {
+      packet[i*2] = uint8_t(values[i]); packet[i*2+1] = uint8_t(values[i] >> 8);
+    }
+    const uint32_t low = ESP.getMinFreeHeap();
+    for (unsigned i = 0; i < 4; ++i) packet[16+i] = uint8_t(low >> (8*i));
+    ch->setValue(packet, sizeof(packet));
+  }
+};
+static BLECharacteristic *pEnhanced;
+static std::atomic<uint32_t> markRequest{0};
+static StreamEpoch enhancedSubscription, streaming, signalSubscription, motionSubscription;
+static uint32_t sessionEpoch, signalEpoch, motionEpoch;
+static std::atomic<uint32_t> peerMtu{23}, peerId{UINT16_MAX};
+static LossCount submitFailures, adcOverflow, fifoOverflow;
+static uint8_t sampleIndex = 0;  // battery decimator, independent of transport
+uint8_t mac[6];
 
-// Flags to start/stop adc_continuous_mode
-static volatile bool adc_start_requested = false;
-static volatile bool adc_stop_requested = false;
+// Cumulative since boot, including across STOP/START and reconnect.
+void radioStats(uint16_t &adc, uint16_t &motion, uint16_t &failed, uint16_t &overflow) {
+  adc = signalRows.dropped;
+  motion = motionRows.dropped;
+  failed = submitFailures;
+  uint32_t total = uint32_t(adcOverflow) + uint32_t(fifoOverflow);
+  overflow = total > UINT16_MAX ? UINT16_MAX : total;
+}
 
 BLECharacteristic *pDataCharacteristic;
 BLECharacteristic *pControlCharacteristic;
 BLECharacteristic *pBatteryCharacteristic;
 BLECharacteristic *pIMUCharacteristic;
-
-// Global sample counter (each sample's packet counter)
-uint8_t overallCounter = 0;
-
 
 // Battery monitoring - stores latest ADC reading from A6
 static volatile uint16_t latestBatteryRaw = 0;
@@ -176,7 +198,7 @@ static volatile uint16_t latestBatteryRaw = 0;
 static uint32_t batteryWinStartMs = 0;
 static uint32_t batteryWinSum = 0;
 static uint16_t batteryWinCount = 0;
-static uint16_t batteryAvgToSend = 0;  // Calibrated pin mV or raw counts; 0 when not ready yet
+static uint16_t batteryAvgToSend = 0;  // Calibrated pin mV; 0 when not ready yet
 static uint16_t isCharging = 0;        // 0 when not charging
 static uint8_t lastBatteryPct = 255;   // 255 is unset
 static uint8_t consecutiveChargingCheck = 3;
@@ -220,13 +242,44 @@ void sleepWhenLowBattery();
 #define BLE_REQUEST_CONN_PARAMS(server, ...) (server)->updateConnParams(__VA_ARGS__)
 #endif
 
-// Add a CCCD (0x2902) on Bluedroid; NimBLE creates it automatically for NOTIFY/INDICATE
-static inline void addCCCD(BLECharacteristic *characteristic) {
-#if defined(CONFIG_BLUEDROID_ENABLED)
-  characteristic->addDescriptor(new BLE2902());
-#else
-  (void)characteristic;
-#endif
+class Subscription : public BLEDescriptorCallbacks {
+  StreamEpoch &epoch;
+public:
+  explicit Subscription(StreamEpoch &value) : epoch(value) {}
+  void onWrite(BLEDescriptor *descriptor) override {
+    bool enabled = descriptor->getLength() == 2 && descriptor->getValue()[0] == 1 &&
+                   descriptor->getValue()[1] == 0;
+    if (enabled != bool(epoch)) epoch.set(enabled);
+    if (!enabled && &epoch==&enhancedSubscription && StreamEpoch::tag(streaming.snapshot()))
+      streaming.set(false);
+  }
+};
+
+// Arduino-ESP32 3.2.0 reports esp_ble_gatts_send_indicate(..., false)
+// synchronously through onStatus. SUCCESS_NOTIFY means submitted, not delivered.
+class SubmitStatus : public BLECharacteristicCallbacks {
+public:
+  void onRead(BLECharacteristic *c) override {
+    // Only advertise enhanced mode if one complete row and status both fit.
+    if (c == pEnhanced && !streaming)
+      c->setValue(peerMtu.load() >= 14u + 2u*(NUM_CHANNELS-1) ? "CDP2" : "CDP1");
+  }
+  bool accepted = false;
+  void onStatus(BLECharacteristic *, Status status, uint32_t) override {
+    accepted = status == Status::SUCCESS_NOTIFY;
+  }
+};
+static SubmitStatus submitStatus;
+static Subscription enhancedCCCD(enhancedSubscription);
+static Subscription signalCCCD(signalSubscription), motionCCCD(motionSubscription);
+
+static inline void addCCCD(BLECharacteristic *characteristic, BLEDescriptorCallbacks *cb = nullptr) {
+  auto descriptor = new BLE2902();
+  if (cb) {
+    descriptor->setCallbacks(cb);
+    characteristic->setCallbacks(&submitStatus);
+  }
+  characteristic->addDescriptor(descriptor);
 }
 
 // ----- BLE Server Callbacks -----
@@ -238,35 +291,36 @@ class MyServerCallbacks : public BLEServerCallbacks {
     vTaskDelay(200 / portTICK_PERIOD_MS);
     digitalWrite(LED_BUILTIN, LOW);
 
-    // Apply +3 dBm to the active connection
-    BLEDevice::setPower(BLE_TX_POWER, ESP_BLE_PWR_TYPE_CONN_HDL0);
     BLEDevice::stopAdvertising();  // Explicitly stop advertising
   }
 #if defined(CONFIG_BLUEDROID_ENABLED)
   void onConnect(BLEServer *pServer, esp_ble_gatts_cb_param_t *param) override {
-    // Request a 7.5-15 ms connection interval while preserving the
-    // connection's current latency and supervision timeout.
+    peerId = param->connect.conn_id;
+    peerMtu = 23;
+    radio::connect(pServer, param);
     BLE_REQUEST_CONN_PARAMS(
       pServer,
       param->connect.remote_bda,
       0x0006,  // 6 * 1.25 ms = 7.5 ms
       0x000C,  // 12 * 1.25 ms = 15 ms
-      param->connect.conn_params.latency,
-      param->connect.conn_params.timeout);
+      0,
+      BAND_TIMEOUT ? BAND_TIMEOUT : param->connect.conn_params.timeout);
   }
-#elif defined(CONFIG_NIMBLE_ENABLED)
-  void onConnect(BLEServer *pServer, struct ble_gap_conn_desc *desc) override {
-    BLE_REQUEST_CONN_PARAMS(
-      pServer,
-      desc->conn_handle,
-      6,   // 6 * 1.25 ms = 7.5 ms
-      12,  // 12 * 1.25 ms = 15 ms
-      desc->conn_latency,
-      desc->supervision_timeout);
+  void onMtuChanged(BLEServer *, esp_ble_gatts_cb_param_t *param) override {
+    if (peerId == param->mtu.conn_id && param->mtu.mtu >= 23) peerMtu = param->mtu.mtu;
   }
 #endif
 
+  void onDisconnect(BLEServer *, esp_ble_gatts_cb_param_t *param) override {
+    radio::disconnected(static_cast<uint8_t>(param->disconnect.reason));
+  }
   void onDisconnect(BLEServer *pServer) override {
+    streaming.set(false);
+    peerId = UINT16_MAX;
+    peerMtu = 23;
+    enhancedSubscription.set(false);
+    signalSubscription.set(false);
+    motionSubscription.set(false);
     pixels.setPixelColor(0, pixels.Color(PIXEL_BRIGHTNESS, 0, 0));  // Red on disconnect
     pixels.show();
     // Vibrate twice on disconnect
@@ -278,18 +332,7 @@ class MyServerCallbacks : public BLEServerCallbacks {
     vTaskDelay(200 / portTICK_PERIOD_MS);
     digitalWrite(LED_BUILTIN, LOW);
 
-    streaming = false;
-    // Reset payload state and battery states on disconnect
-    sampleIndex = 0;
-    payload_wr = 0;
-    payload_rd = 0;
-    payload_full = 0;
-    resetSampleState();
-    lastBatteryPct = 255;
-    isCharging = 0;
     ledBlinkCycles = -1;
-
-    adc_stop_requested = true;  // Request stop
     BLEDevice::startAdvertising();
   }
 };
@@ -302,31 +345,22 @@ class ControlCallback : public BLECharacteristicCallbacks {
     cmd.trim();
     cmd.toUpperCase();
 
-    if (cmd == "START") {
+    const uint8_t tag = cdp::startTag(cmd.c_str(), cmd.length(), enhancedSubscription, peerMtu, NUM_CHANNELS-1);
+    const uint32_t epoch = streaming.snapshot();
+    if (StreamEpoch::tag(epoch) && cmd == String("MARK ") + String(StreamEpoch::tag(epoch))) {
+      markRequest.store(epoch);
+      return;
+    }
+    if (cmd == "START" || tag) {
+      if (streaming) return;
       pixels.setPixelColor(0, pixels.Color(0, 0, PIXEL_BRIGHTNESS));  // Blue
       pixels.show();
-      overallCounter = 0;
-      sampleIndex = 0;
-      payload_wr = 0;
-      payload_rd = 0;
-      payload_full = 0;
-      resetSampleState();
-
-      // Start battery averaging window on streaming start
-      batteryWinStartMs = millis();
-      batteryWinSum = 0;
-      batteryWinCount = 0;
-      batteryAvgToSend = 0;
-      isCharging = 0;
-      lastBatteryPct = 255;
       ledBlinkCycles = -1;
-
-      streaming = true;
+      streaming.set(true, tag);
     } else if (cmd == "STOP") {
       pixels.setPixelColor(0, pixels.Color(0, PIXEL_BRIGHTNESS, 0));  // Green
       pixels.show();
-      streaming = false;
-      resetSampleState();
+      streaming.set(false);
     } else if (cmd == "WHORU") {
       characteristic->setValue("NPG-LITE");
       characteristic->notify();
@@ -388,11 +422,7 @@ void checkBatteryAndDisconnect() {
     return;
 
   float voltage = (batteryAvgToSend / 1000.0) * 2;
-  if (batteryCalibrationAvailable) {
-    voltage = voltage + 0.05;  // Calibrated version
-  } else {
-    voltage = voltage - 0.02;
-  }
+  voltage += 0.05f;
   float percentage = ceil(interpolatePercentage(voltage));
 
   // Send decreased battery percentage immediately
@@ -434,7 +464,7 @@ void checkBatteryAndDisconnect() {
     ledBlinkCycles = 0;  // blink until battery is in the range of 5-10%
   } else if (percentage < STREAMING_MIN_BATTERY) {
     // Stop streaming
-    streaming = false;
+    streaming.set(false);
 
     // Stop ADC since loop() won't run again before deep sleep
     adc_dma_stop();
@@ -467,28 +497,27 @@ void sleepWhenLowBattery() {
 
 // Check battery on boot and go to deep sleep if battery < BOOT_MIN_BATTERY
 void checkInitialBattery() {
-  int count = 0;
-  float sum = 0.0;
-  unsigned long startMillis = millis();
-  while (millis() - startMillis < 100)  // Collect battery voltage samples for 100ms
-  {
-    int analogValue = batteryCalibrationAvailable
-                        ? analogReadMilliVolts(BATTERY_PIN)
-                        : analogRead(BATTERY_PIN);
-    sum += analogValue;
-    count++;
+  // Own the one-shot unit explicitly and release it before DMA takes ADC1.
+  // Raw ADC codes are not mV. Do not stream without a usable battery monitor.
+  if (!batteryCalibrationAvailable) { sleepWhenLowBattery(); return; }
+  adc_oneshot_unit_handle_t unit = nullptr;
+  adc_oneshot_unit_init_cfg_t cfg{};
+  cfg.unit_id = ADC_UNIT_1;
+  adc_oneshot_chan_cfg_t channel{};
+  channel.atten = ADC_ATTEN_DB_11;
+  channel.bitwidth = ADC_BITWIDTH_12;
+  bool valid = adc_oneshot_new_unit(&cfg, &unit) == ESP_OK &&
+               adc_oneshot_config_channel(unit, ADC_CHANNEL_6, &channel) == ESP_OK;
+  uint32_t count = 0, sum = 0, start = millis();
+  while (valid && millis()-start < 100) {
+    int raw = 0, mv = 0;
+    valid = adc_oneshot_read(unit, ADC_CHANNEL_6, &raw) == ESP_OK &&
+            adc_cali_raw_to_voltage(battery_cali_handle,raw,&mv) == ESP_OK && mv > 0;
+    if (valid) { sum += mv; ++count; }
   }
-  // Avoid divide-by-zero
-  if (count == 0)
-    return;
-
-  float initialBatteryAverage = sum / count;  // Calibrated pin mV or raw counts
-  float voltage = (initialBatteryAverage / 1000.0) * 2;
-  if (batteryCalibrationAvailable) {
-    voltage = voltage + 0.05;
-  } else {
-    voltage = voltage - 0.02;
-  }
+  if (unit && adc_oneshot_del_unit(unit) != ESP_OK) valid = false;
+  if (!valid || !count) { sleepWhenLowBattery(); return; }
+  float voltage = (float(sum)/count) * 0.002f + 0.05f;
   float initialBatteryPercentage = ceil(interpolatePercentage(voltage));  // Calculate battery percentage from LUT
 
   // If battery is low, slowly blink the neopixel
@@ -523,60 +552,46 @@ void checkChannelCount() {
     NUM_CHANNELS = 7;
   else
     NUM_CHANNELS = 4;
-  recomputePacketSizes();
+
 }
 
-
-#define IMU_SAMPLE_SIZE 7  //1 byte counter, 2 byte for 3 Accel
 
 LIS3DH IMU(I2C_MODE, 0x19);
+static bool motionReady = false;
+static uint32_t lastMotionPoll;
+static FifoClock motionClock;
 
-static TaskHandle_t imuTaskHandle = NULL;
-
-void IRAM_ATTR imuISR() {
-  assert(imuTaskHandle != NULL);
-  vTaskNotifyGiveFromISR(imuTaskHandle, NULL);
-}
-
-void imuTask(void *parameter) {
-
-  uint8_t imuPacket[32 * IMU_SAMPLE_SIZE];  // max fifo size
-  uint8_t sampleIndex = 0;
-  int samples_available = 0;
-
-  while (true) {
-
-    while (streaming) {
-      ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-      // last 5 bits contain number of samples in fifo
-      samples_available = IMU.fifoGetStatus() & 0x1F;
-
-      for (int i = 0; i < samples_available; i++) {
-        int16_t ax = IMU.readRawAccelX();
-        int16_t ay = IMU.readRawAccelY();
-        int16_t az = IMU.readRawAccelZ();
-        imuPacket[i * IMU_SAMPLE_SIZE] = sampleIndex;
-        imuPacket[i * IMU_SAMPLE_SIZE + 1] = highByte(ax);
-        imuPacket[i * IMU_SAMPLE_SIZE + 2] = lowByte(ax);
-        imuPacket[i * IMU_SAMPLE_SIZE + 3] = highByte(ay);
-        imuPacket[i * IMU_SAMPLE_SIZE + 4] = lowByte(ay);
-        imuPacket[i * IMU_SAMPLE_SIZE + 5] = highByte(az);
-        imuPacket[i * IMU_SAMPLE_SIZE + 6] = lowByte(az);
-        sampleIndex++;
-      }
-
-      pIMUCharacteristic->setValue(imuPacket, samples_available * IMU_SAMPLE_SIZE);
-      pIMUCharacteristic->notify();
-    }
-    delay(100);
+// The sensor still samples at 100 Hz. Poll its hardware FIFO every five
+// periods in loop(), avoiding a second BLE sender and a racing FIFO reset.
+static void drainMotion() {
+  if (!motionReady || !(motionEpoch & 1)) return;
+  uint32_t now = millis();
+  if (now - lastMotionPoll < 5000u / chords::motionHz) return;
+  lastMotionPoll = now;
+  uint8_t status = IMU.fifoGetStatus();
+  if (status & 0x40) fifoOverflow.increment();  // OVRN_FIFO: full, not a row count
+  const uint32_t anchor = micros();
+  unsigned count = (status & 0x40) ? 32 : status & 0x1f;
+  const uint32_t first = motionClock.first(anchor,count,1000000u/chords::motionHz);
+  for (unsigned i = 0; i < count; ++i) {
+    uint16_t xyz[] = {uint16_t(IMU.readRawAccelX()), uint16_t(IMU.readRawAccelY()),
+                      uint16_t(IMU.readRawAccelZ())};
+    motionRows.push(xyz, 3, first + i*(1000000u/chords::motionHz));
   }
 }
+
+class InfoCallbacks : public BLECharacteristicCallbacks {
+  void onRead(BLECharacteristic *c) override {
+    uint8_t data[20]{};
+    chords::encode(data, NUM_CHANNELS - 1, motionReady ? chords::motionHz : 0, streaming);
+    c->setValue(data, sizeof(data));
+  }
+};
 
 void imu_task_setup() {
   IMU.settings.adcEnabled = 0;
   IMU.settings.tempEnabled = 0;
-  IMU.settings.accelSampleRate = 100;  //Hz.  Can be: 0,1,10,25,50,100,200,400,1600,5000 Hz
+  IMU.settings.accelSampleRate = chords::motionHz;
   IMU.settings.accelRange = 2;         //Max G force readable.  Can be: 2, 4, 8, 16
   IMU.settings.xAccelEnabled = 1;
   IMU.settings.yAccelEnabled = 1;
@@ -587,25 +602,10 @@ void imu_task_setup() {
   IMU.settings.fifoMode = 2;
 
   if (IMU.begin() == IMU_SUCCESS) {
-    pixels.setPixelColor(2, pixels.Color(0, PIXEL_BRIGHTNESS, 0));  // Green on IMU
-    pixels.show();
-
     IMU.fifoBegin();
-    IMU.fifoClear();
-    IMU.fifoStartRec();  //cause fifo to start taking data (re-applies mode bits)
-
-    hw_timer_t *imu_timer = timerBegin(1000000);
-    if (imu_timer == NULL) {
-      return;
-    }
-
-    xTaskCreate(imuTask, "imuTask", 4096, NULL, 1, &imuTaskHandle);
-
-    timerAttachInterrupt(imu_timer, &imuISR);
-    uint16_t SR = IMU.settings.accelSampleRate / IMU.settings.fifoThreshold;
-    timerAlarm(imu_timer, 1000000 / SR, true, 0);
-  } else {
-    pixels.setPixelColor(2, pixels.Color(PIXEL_BRIGHTNESS, 0, 0));  // Red on no IMU
+    IMU.fifoEnd();  // bypass until a subscribed session starts
+    motionReady = true;
+    pixels.setPixelColor(2, pixels.Color(0, PIXEL_BRIGHTNESS, 0));
     pixels.show();
   }
 }
@@ -663,7 +663,7 @@ void setup() {
     sprintf(deviceName, "NPG-Lite-Band-3CH:%02X:%02X", mac[4], mac[5]);
   BLEDevice::init(deviceName);
 
-  // Set BLE TX power to +3 dBm for default/advertising/scan
+  BLEDevice::setCustomGapHandler(radio::gap);
   BLEDevice::setPower(BLE_TX_POWER, ESP_BLE_PWR_TYPE_DEFAULT);
   BLEDevice::setPower(BLE_TX_POWER, ESP_BLE_PWR_TYPE_ADV);
   BLEDevice::setPower(BLE_TX_POWER, ESP_BLE_PWR_TYPE_SCAN);
@@ -673,13 +673,13 @@ void setup() {
 
   pBLEServer = BLEDevice::createServer();
   pBLEServer->setCallbacks(new MyServerCallbacks());
-  BLEService *pService = pBLEServer->createService(SERVICE_UUID);
+  BLEService *pService = pBLEServer->createService(BLEUUID(SERVICE_UUID), 32);
 
   // Data Characteristic (Notify only) for ADC data
   pDataCharacteristic = pService->createCharacteristic(
     DATA_CHAR_UUID,
     BLECharacteristic::PROPERTY_NOTIFY);
-  addCCCD(pDataCharacteristic);
+  addCCCD(pDataCharacteristic, &signalCCCD);
 
   // Control Characteristic (Read/Write/Notify)
   pControlCharacteristic = pService->createCharacteristic(
@@ -692,7 +692,7 @@ void setup() {
   pIMUCharacteristic = pService->createCharacteristic(
     IMU_CHAR_UUID,
     BLECharacteristic::PROPERTY_NOTIFY);
-  addCCCD(pIMUCharacteristic);
+  addCCCD(pIMUCharacteristic, &motionCCCD);
 
   // Battery Characteristic (Read/Notify)
   pBatteryCharacteristic = pService->createCharacteristic(
@@ -700,6 +700,25 @@ void setup() {
     BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   addCCCD(pBatteryCharacteristic);
 
+  // Finish sensor discovery before a client can read INFO.
+  if (Wire.begin(SDA, SCL)) {
+    Wire.setClock(400000);
+    imu_task_setup();
+  }
+  if (!motionReady) {
+    pixels.setPixelColor(2, pixels.Color(PIXEL_BRIGHTNESS, 0, 0));
+    pixels.show();
+  }
+  BLECharacteristic *info = pService->createCharacteristic(chords::infoUuid, BLECharacteristic::PROPERTY_READ);
+  info->setCallbacks(new InfoCallbacks());
+  auto *health = pService->createCharacteristic("ccda99dc-7cc6-458e-ab71-55c54d749304", BLECharacteristic::PROPERTY_READ);
+  health->setCallbacks(new radio::Health());
+  auto *queues = pService->createCharacteristic("ccda99dc-7cc6-458e-ab71-55c54d749305", BLECharacteristic::PROPERTY_READ);
+  queues->setCallbacks(new QueueHealth());
+  pEnhanced = pService->createCharacteristic("ccda99dc-7cc6-458e-ab71-55c54d749307",
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  pEnhanced->setValue("CDP2");
+  addCCCD(pEnhanced, &enhancedCCCD);
   pService->start();
 
   // Advertise the device name at a fixed 185 ms interval (same API on Bluedroid and NimBLE)
@@ -708,36 +727,137 @@ void setup() {
   pAdvertising->setMaxInterval(ADV_INTERVAL);
   BLEDevice::startAdvertising();
 
-  //Start imu task
-  Wire.begin(SDA, SCL);
-  Wire.setClock(400000);
-  imu_task_setup();
-}
-bool dma_on = false;
-void loop() {
-  if (streaming) {
-    if (!dma_on) {
-      adc_dma_start();
-      dma_on = true;
-    }
-    // Battery check only when streaming (every battery check interval)
-    unsigned long currentMillis = millis();
-    if (currentMillis - lastBatteryCheck >= BATTERY_CHECK_INTERVAL) {
-      lastBatteryCheck = currentMillis;
-      checkBatteryAndDisconnect();
-    }
 
-    // Block until semaphore is given by ISR (allows deep sleep)
-    if (xSemaphoreTake(adc_data_semaphore, portMAX_DELAY) == pdTRUE) {
-      handle_adc_dma_and_notify();
+}
+static uint32_t scanTime;
+static bool startPending;
+static uint32_t lastReport;
+static uint16_t seenAdc, seenFifo;
+static void syncSession() {
+  const uint32_t next = streaming.snapshot();
+  const bool framed = StreamEpoch::tag(next) != 0;
+  const uint32_t signal = framed ? enhancedSubscription.snapshot() : signalSubscription.snapshot();
+  const uint32_t motion = framed ? signal : motionSubscription.snapshot();
+  bool restart = sessionEpoch != next;
+  if (restart && framed) { seenAdc = adcOverflow; seenFifo = fifoOverflow; }
+  if (restart || signalEpoch != signal) {
+    // Recreate the DMA pool too: queued conversions predate this epoch.
+    adc_dma_stop();
+    resetSampleState();
+    signalRows.reset();
+    signalEpoch = signal;
+    scanTime = micros();
+    if (next & 1) adc_dma_start();  // battery acquisition even without a CCCD
+  }
+  if (restart || motionEpoch != motion) {
+    motionRows.reset();
+    motionClock.reset();
+    motionEpoch = motion;
+    if (motionReady) {
+      IMU.fifoEnd();
+      if (next & motion & 1) IMU.fifoStartRec();
+      lastMotionPoll = millis();
     }
-  } else {
-    if (dma_on) {
-      adc_dma_stop();
-      dma_on = false;
+  }
+  if (restart) {
+    if (framed) {
+      signalRows.dropped.n.store(0); motionRows.dropped.n.store(0);
+      startPending = true; lastReport = millis();
+    } else if (StreamEpoch::tag(sessionEpoch)) pEnhanced->setValue("CDP2");
+    sampleIndex = 0;
+    batteryWinStartMs = millis();
+    batteryWinSum = batteryWinCount = batteryAvgToSend = isCharging = 0;
+    lastBatteryPct = 255;
+    sessionEpoch = next;
+  }
+}
+
+static bool currentSession() {
+  return (sessionEpoch & 1) && streaming.snapshot() == sessionEpoch &&
+         (StreamEpoch::tag(sessionEpoch) ? ((signalEpoch & 1) && enhancedSubscription.snapshot()==signalEpoch) :
+          (signalSubscription.snapshot() == signalEpoch && motionSubscription.snapshot() == motionEpoch));
+}
+
+static void pumpStreams() {
+  static bool motionFirst = false;
+  const uint32_t id = peerId.load();
+  if (id == UINT16_MAX) return;
+  // Bound work per pass and alternate first choice even after a rejection.
+  // Zero credits is backpressure, not a failed submission.
+  for (unsigned budget = 0; budget < 4 && currentSession(); ++budget) {
+    static bool waiting = false;
+    if (!esp_ble_get_cur_sendable_packets_num(id)) {
+      if (!waiting && (signalRows.size() || motionRows.size())) { blocked.increment(); waiting = true; }
+      return;
     }
-    // Longer delay when idle to maximize sleep time
-    vTaskDelay(pdMS_TO_TICKS(100));
+    waiting = false;
+    bool motion = motionFirst;
+    auto submit = [&](uint8_t *bytes, unsigned length) {
+      BLECharacteristic *c = StreamEpoch::tag(sessionEpoch) ? pEnhanced : (motion ? pIMUCharacteristic : pDataCharacteristic);
+      c->setValue(bytes, length);
+      if (!currentSession() || peerId != id) return false;
+      if (c->getLength() != length) { submitFailures.increment(); return false; }
+      submitStatus.accepted = false;
+      c->notify();
+      if (!submitStatus.accepted) submitFailures.increment();
+      return submitStatus.accepted;
+    };
+    const uint8_t tag = StreamEpoch::tag(sessionEpoch);
+    const bool drain = tag && markRequest.load()==sessionEpoch;
+    const bool marker = drain && !signalRows.size() && !motionRows.size() && !startPending;
+    if (tag && (startPending || marker || millis()-lastReport >= 1000)) {
+      const uint16_t a=adcOverflow, m=fifoOverflow;
+      uint8_t status[19] = {3,tag};
+      cdp::put(status+2,signalRows.next()); cdp::put(status+6,micros());
+      // Once saturated, an unchanged counter can no longer certify integrity.
+      const bool uncertain = a != seenAdc || m != seenFifo || a == UINT16_MAX || m == UINT16_MAX ||
+                             signalRows.dropped == UINT16_MAX || motionRows.dropped == UINT16_MAX;
+      status[10] = (startPending ? 16 : marker ? 32 : 0) | (uncertain ? 4 : 0);
+      cdp::put(status+11,motionRows.next());
+      cdp::put(status+15,signalRows.dropped,2); cdp::put(status+17,motionRows.dropped,2);
+      if (!submit(status,sizeof(status))) return;
+      // A successfully submitted notification can still be lost. Keep the
+      // overflow latch through the boundary that authorizes normal export.
+      if (marker) { markRequest.store(0); seenAdc=a; seenFifo=m; }
+      startPending=false; lastReport=millis();
+      continue;
+    }
+    auto send = [&]() {
+      if (motion) return (motionEpoch & 1) ? motionRows.send(peerMtu, drain && motionRows.size()<5 ? motionRows.size() : 5, submit, millis(), chords::motionHz, tag, 2) : Tx::Waiting;
+      return (signalEpoch & 1) ? signalRows.send(peerMtu, drain && signalRows.size()<BLOCK_COUNT ? signalRows.size() : BLOCK_COUNT, submit, millis(), chords::signalHz, tag, 1) : Tx::Waiting;
+    };
+    Tx result = send();
+    if (result == Tx::Waiting) {
+      motion = !motion;
+      result = send();
+    }
+    motionFirst = !motion;
+    if (result != Tx::Accepted) return;
+  }
+}
+
+void loop() {
+  syncSession();
+  if (!(sessionEpoch & 1)) {
+    depths = 0;
+    vTaskDelay(pdMS_TO_TICKS(10));
+    return;
+  }
+  // Wake on DMA or a short timeout for FIFO polling and congestion recovery.
+  xSemaphoreTake(adc_data_semaphore, pdMS_TO_TICKS(2));
+  if (!currentSession()) return;
+  handle_adc_dma_and_notify();
+  drainMotion();
+  const uint32_t prev = peaks.load();
+  const uint32_t s = signalRows.size(), m = motionRows.size();
+  peaks = (s > (prev & 65535u) ? s : (prev & 65535u)) |
+          ((m > (prev >> 16) ? m : (prev >> 16)) << 16);
+  pumpStreams();
+  depths = signalRows.size() | (motionRows.size() << 16);
+  unsigned long currentMillis = millis();
+  if (currentSession() && currentMillis - lastBatteryCheck >= BATTERY_CHECK_INTERVAL) {
+    lastBatteryCheck = currentMillis;
+    checkBatteryAndDisconnect();
   }
 }
 
@@ -787,6 +907,10 @@ static void adc_dma_init() {
       xSemaphoreGiveFromISR(adc_data_semaphore, &xHigherPriorityTaskWoken);
       return (xHigherPriorityTaskWoken == pdTRUE);  // Yield if higher priority task woken
     },
+    .on_pool_ovf = [](adc_continuous_handle_t, const adc_continuous_evt_data_t *, void *) -> bool {
+      adcOverflow.increment();
+      return false;
+    },
   };
   ESP_ERROR_CHECK(adc_continuous_register_event_callbacks(adc_handle, &cbs, nullptr));
 
@@ -794,7 +918,7 @@ static void adc_dma_init() {
     .pattern_num = NUM_CHANNELS,
     .adc_pattern = pattern,
     // total sample rate = per-channel * number of channels
-    .sample_freq_hz = (uint32_t)(SAMP_RATE * NUM_CHANNELS),  // 2000 SPS total
+    .sample_freq_hz = (uint32_t)(chords::signalHz * NUM_CHANNELS),  // Includes battery
     .conv_mode = ADC_CONV_SINGLE_UNIT_1,
     .format = ADC_OUTPUT_TYPE,  // TYPE2 (unit, channel, data)
   };
@@ -842,10 +966,10 @@ static void handle_adc_dma_and_notify() {
   // Assemble Channel data into sample packets
   // use global last_vals/have_mask
   const uint32_t FULL_MASK = (1u << NUM_CHANNELS) - 1;
-  uint8_t dma_buf[NUM_CHANNELS_MAX * SOC_ADC_DIGI_RESULT_BYTES * BLOCK_COUNT];
+  alignas(4) uint8_t dma_buf[NUM_CHANNELS_MAX * SOC_ADC_DIGI_RESULT_BYTES * BLOCK_COUNT];
 
-  // Drain ADC driver until empty OR until our payload buffers are full
-  while (payload_full < BLE_PAYLOAD_BUFFERS) {
+  // Five frames fit in the pool. Always finish each read, even if full.
+  for (unsigned read = 0; read < 5; ++read) {
     // Read whatever DMA has buffered
     uint32_t ret_len = 0;
 
@@ -862,6 +986,12 @@ static void handle_adc_dma_and_notify() {
       // map physical channel → logical index (0..NUM_CHANNELS-1)
       int8_t idx = (ch_hw < (uint8_t)sizeof(hw2idx)) ? hw2idx[ch_hw] : -1;
       if (idx >= 0 && idx < (int8_t)NUM_CHANNELS) {
+        // Never combine an incomplete scan and a subsequent conversion.
+        if (have_mask != ((1u << idx)-1u)) {
+          have_mask = 0;
+          fifoOverflow.increment(); // unknown discontinuity, not a dropped-row count
+          if (idx != 0) continue;
+        }
         // Apply fix only to BioAmp channels (A0-A5), NOT battery (A6)
         if (idx < (NUM_CHANNELS - 1)) {
           last_vals[idx] = fix_raw_if_needed(raw);
@@ -876,28 +1006,11 @@ static void handle_adc_dma_and_notify() {
         }
       }
 
-      // When we have all channels, emit one record into current payload buffer
       if (have_mask == FULL_MASK) {
-        // If all payload buffers are full, stop reading
-        if (payload_full >= BLE_PAYLOAD_BUFFERS) {
-          have_mask = 0;
-          break;
-        }
-
-        // Calculate offset in blePayload buffer
-        uint16_t offset = sampleIndex * SINGLE_SAMPLE_LEN;
-
-        // Write counter directly to blePayload buffer
-        blePayload[payload_wr][offset] = overallCounter;
-        overallCounter = (overallCounter + 1) & 0xFF;
-
-        // Big-endian packing directly to blePayload buffer
-        for (uint8_t c = 0; c < NUM_CHANNELS - 1; c++) {
-          uint16_t v = last_vals[c];
-          blePayload[payload_wr][offset + 1 + c * 2] = (uint8_t)((v >> 8) & 0xFF);
-          blePayload[payload_wr][offset + 1 + c * 2 + 1] = (uint8_t)(v & 0xFF);
-        }
-
+        // Queue service time is not sample time. Anchor the nominal conversion
+        // clock once per DMA start, not once per read of a backlogged pool.
+        scanTime += 1000000u/chords::signalHz;
+        if (signalEpoch & 1) signalRows.push(last_vals, NUM_CHANNELS - 1, scanTime);
         sampleIndex++;
 
         if (sampleIndex >= BLOCK_COUNT) {
@@ -906,14 +1019,14 @@ static void handle_adc_dma_and_notify() {
           // Log one battery value per completed packet, using the mode selected at boot.
           if (NUM_CHANNELS > 0) {
             uint16_t batt = last_vals[NUM_CHANNELS - 1];
-            if (batteryCalibrationAvailable) {
-              int battMilliVolts = 0;
-              ESP_ERROR_CHECK(adc_cali_raw_to_voltage(
-                battery_cali_handle, batt, &battMilliVolts));
-              batteryWinSum += battMilliVolts;
-            } else {
-              batteryWinSum += batt;
+            int mv = 0;
+            if (!batteryCalibrationAvailable || adc_cali_raw_to_voltage(battery_cali_handle,batt,&mv) != ESP_OK || mv <= 0) {
+              streaming.set(false);
+              adc_dma_stop();
+              sleepWhenLowBattery();
+              return;
             }
+            batteryWinSum += mv;
             batteryWinCount++;
           }
 
@@ -931,25 +1044,9 @@ static void handle_adc_dma_and_notify() {
             batteryWinCount = 0;
           }
 
-          payload_full++;
-          payload_wr = (payload_wr + 1) % BLE_PAYLOAD_BUFFERS;
-
-          // If all payload buffers are full, stop reading
-          if (payload_full >= BLE_PAYLOAD_BUFFERS) {
-            have_mask = 0;
-            break;
-          }
         }
-
         have_mask = 0;  // reset for next triplet
       }
     }
-  }
-  while (payload_full > 0 && streaming) {
-    pDataCharacteristic->setValue(blePayload[payload_rd], NEW_PACKET_LEN);
-    pDataCharacteristic->notify();
-
-    payload_rd = (uint8_t)((payload_rd + 1) % BLE_PAYLOAD_BUFFERS);
-    payload_full--;
   }
 }
