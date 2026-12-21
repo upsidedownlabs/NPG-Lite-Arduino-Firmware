@@ -1,5 +1,7 @@
 # NPG Lite Arduino Firmware
 
+See [NPG Lite EMG Band acquisition](BAND-PROTOCOL.md) for BLE compatibility, timing and recording limits.
+
 **Neuro PlayGround (NPG) Lite** is an open-source neuroscience development board by [Upside Down Labs](https://upsidedownlabs.tech/) that lets you read, process, and act on bio-potential signals like EEG, EMG, and EOG. This repository contains several standalone examples for the NPG Lite hardware.
 
 

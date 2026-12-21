@@ -73,6 +73,7 @@ jobs:
         arduino-cli lib install "WiFiManager"
         arduino-cli lib install "WebSockets"
         arduino-cli lib install "OneButton"
+        arduino-cli lib install "SparkFun LIS3DH Arduino Library"
 
     - name: 🏗️ Create build directory
       if: steps.check-release.outputs.exists == 'false'
