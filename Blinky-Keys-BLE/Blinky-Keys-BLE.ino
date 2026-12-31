@@ -24,6 +24,10 @@
 #include <BLEServer.h>
 #include <BLE2902.h>
 #include <BLEHIDDevice.h>
+#include <sdkconfig.h>
+#if defined(CONFIG_NIMBLE_ENABLED)
+#include <services/gap/ble_svc_gap.h>
+#endif
 #include <HIDTypes.h>
 #include <HIDKeyboardTypes.h>
 
@@ -378,7 +382,13 @@ void setup()
 
   // Set device name
   String deviceName = "Winky Blinky " + bleMAC.substring(bleMAC.length() - 5);
+#if defined(CONFIG_BLUEDROID_ENABLED)
   esp_ble_gap_set_device_name(deviceName.c_str());
+#elif defined(CONFIG_NIMBLE_ENABLED)
+  ble_svc_gap_device_name_set(deviceName.c_str());
+  // NimBLE advertises the name passed to init() unless it is also set here
+  BLEDevice::getAdvertising()->setName(deviceName);
+#endif
   BLEServer *pServer = BLEDevice::createServer();
   pServer->setCallbacks(new MyCallbacks());
 
